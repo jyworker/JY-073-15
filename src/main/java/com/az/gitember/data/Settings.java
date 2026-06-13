@@ -3,6 +3,8 @@ package com.az.gitember.data;
 import com.fasterxml.jackson.annotation.JsonAutoDetect;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -113,12 +115,23 @@ public class Settings {
     @JsonDeserialize(as = TreeSet.class)
     private TreeSet<String> ignoreCompareFiles = new TreeSet<>();
 
+    @JsonDeserialize(as = ArrayList.class)
+    private List<FilterCriteria> filterBookmarks = new ArrayList<>();
+
     public TreeSet<String> getIgnoreCompareFiles() {
         return ignoreCompareFiles;
     }
 
     public void setIgnoreCompareFiles(TreeSet<String> ignoreCompareFiles) {
         this.ignoreCompareFiles = ignoreCompareFiles;
+    }
+
+    public List<FilterCriteria> getFilterBookmarks() {
+        return filterBookmarks;
+    }
+
+    public void setFilterBookmarks(List<FilterCriteria> filterBookmarks) {
+        this.filterBookmarks = filterBookmarks;
     }
 
     /**

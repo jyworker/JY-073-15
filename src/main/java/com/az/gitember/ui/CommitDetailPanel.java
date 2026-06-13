@@ -14,6 +14,8 @@ import org.fife.ui.rtextarea.RTextScrollPane;
 import javax.swing.*;
 import javax.swing.table.AbstractTableModel;
 import javax.swing.table.DefaultTableCellRenderer;
+import javax.swing.text.DefaultHighlighter;
+import javax.swing.text.Highlighter;
 import java.awt.*;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
@@ -29,6 +31,7 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.regex.Pattern;
 
 /**
  * Detail panel shown when a commit is selected in the history.
@@ -584,6 +587,53 @@ public class CommitDetailPanel extends JPanel {
     public void setMatchedFiles(Set<String> files) {
         this.matchedFiles = (files != null) ? files : Set.of();
         filesTable.repaint();
+    }
+
+    private static final Color HIGHLIGHT_COLOR = new Color(255, 235, 59, 180);
+
+    public void applyHighlights(List<String> terms, Pattern compiledMessagePattern) {
+        clearHighlights();
+        if (terms == null || terms.isEmpty()) return;
+
+        highlightTextField(msgField, terms, compiledMessagePattern);
+        highlightTextField(authorField, terms, null);
+        highlightTextField(emailField, terms, null);
+    }
+
+    public void clearHighlights() {
+        removeHighlights(msgField);
+        removeHighlights(authorField);
+        removeHighlights(emailField);
+    }
+
+    private void highlightTextField(JTextField field, List<String> terms, Pattern compiledPattern) {
+        String text = field.getText();
+        if (text == null || text.isEmpty()) return;
+
+        Highlighter highlighter = field.getHighlighter();
+        Highlighter.HighlightPainter painter =
+                new DefaultHighlighter.DefaultHighlightPainter(HIGHLIGHT_COLOR);
+
+        for (String term : terms) {
+            if (term == null || term.isEmpty()) continue;
+            try {
+                String lowerText = text.toLowerCase();
+                String lowerTerm = term.toLowerCase();
+                int idx = 0;
+                while ((idx = lowerText.indexOf(lowerTerm, idx)) >= 0) {
+                    highlighter.addHighlight(idx, idx + term.length(), painter);
+                    idx += term.length();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void removeHighlights(JTextField field) {
+        Highlighter highlighter = field.getHighlighter();
+        if (highlighter != null) {
+            highlighter.removeAllHighlights();
+        }
     }
 
     private void fetchAvatarAsync(String email, String authorName) {

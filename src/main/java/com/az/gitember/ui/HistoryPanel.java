@@ -1,6 +1,8 @@
 package com.az.gitember.ui;
 
+import com.az.gitember.data.FilterCriteria;
 import com.az.gitember.data.Project;
+import com.az.gitember.data.ScmItem;
 import com.az.gitember.data.ScmRevisionInformation;
 import com.az.gitember.handler.CreateTagHandler;
 import com.az.gitember.handler.InteractiveRebaseHandler;
@@ -17,27 +19,38 @@ import javax.swing.Timer;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import javax.swing.table.AbstractTableModel;
+import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.TableCellRenderer;
 import java.awt.*;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.image.BufferedImage;
+import java.text.ParseException;
+import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.List;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 
 public class HistoryPanel extends JPanel {
 
     private static final Logger log = Logger.getLogger(HistoryPanel.class.getName());
     private static final int ROW_HEIGHT = 24;
+    private static final SimpleDateFormat DATE_FORMAT = new SimpleDateFormat("yyyy-MM-dd");
 
     private final JTable commitTable;
     private final CommitTableModel tableModel;
     private final CommitDetailPanel detailPanel;
     private final StatusBar statusBar;
     private final CommitGraphRenderer graphRenderer = new CommitGraphRenderer();
+
+    private final AdvancedSearchPanel advancedSearchPanel;
+    private FilterCriteria currentFilterCriteria = new FilterCriteria();
+    private Pattern compiledMessagePattern = null;
 
     // Search components (merged into main toolbar when entire history is shown)
     private final JTextField searchField = new JTextField(20);
@@ -63,6 +76,19 @@ public class HistoryPanel extends JPanel {
         searchField.setMinimumSize(new Dimension(100, 25));
         searchField.setMaximumSize(new Dimension(150, 25));
 
+        advancedSearchPanel = new AdvancedSearchPanel();
+        advancedSearchPanel.addFilterListener(new AdvancedSearchPanel.FilterListener() {
+            @Override
+            public void onFilterApplied(FilterCriteria criteria) {
+                applyAdvancedFilter(criteria);
+            }
+
+            @Override
+            public void onFilterCleared() {
+                clearAdvancedFilter();
+            }
+        });
+
         tableModel = new CommitTableModel();
         commitTable = new JTable(tableModel);
         commitTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
@@ -76,8 +102,10 @@ public class HistoryPanel extends JPanel {
         commitTable.getColumnModel().getColumn(0).setCellRenderer(new GraphCellRenderer());
         commitTable.getColumnModel().getColumn(1).setPreferredWidth(140);
         commitTable.getColumnModel().getColumn(1).setMaxWidth(160);
+        commitTable.getColumnModel().getColumn(1).setCellRenderer(new DateCellRenderer());
         commitTable.getColumnModel().getColumn(2).setPreferredWidth(150);
         commitTable.getColumnModel().getColumn(2).setMaxWidth(200);
+        commitTable.getColumnModel().getColumn(2).setCellRenderer(new AuthorCellRenderer());
 
         detailPanel = new CommitDetailPanel();
         commitTable.getSelectionModel().addListSelectionListener(e -> {
@@ -86,6 +114,7 @@ public class HistoryPanel extends JPanel {
                 if (row >= 0 && row < tableModel.getRowCount()) {
                     ScmRevisionInformation rev = tableModel.getRevisionAt(row);
                     detailPanel.showRevision(rev);
+                    highlightDetailPanelMessage(rev);
                     if (rev != null && !lastSearchResults.isEmpty()) {
                         detailPanel.setMatchedFiles(
                                 lastSearchResults.get(rev.getRevisionFullName()));
@@ -252,7 +281,11 @@ public class HistoryPanel extends JPanel {
         splitPane.setDividerLocation(400);
         splitPane.setResizeWeight(0.65);
 
-        add(splitPane, BorderLayout.CENTER);
+        JPanel centerPanel = new JPanel(new BorderLayout());
+        centerPanel.add(advancedSearchPanel, BorderLayout.NORTH);
+        centerPanel.add(splitPane, BorderLayout.CENTER);
+
+        add(centerPanel, BorderLayout.CENTER);
 
         // Reload history whenever a pull (or other background operation) requests it
         Context.addPropertyChangeListener(Context.PROP_HISTORY_REFRESH, evt ->
@@ -346,6 +379,228 @@ public class HistoryPanel extends JPanel {
     }
 
     public JTextField getSearchField() { return searchField; }
+
+    // ── Advanced filter logic ──────────────────────────────────────────────────
+
+    private void applyAdvancedFilter(FilterCriteria criteria) {
+        currentFilterCriteria = criteria;
+        compiledMessagePattern = null;
+
+        if (criteria.getMessageRegex() != null && !criteria.getMessageRegex().isBlank()) {
+            try {
+                if (criteria.isRegexEnabled()) {
+                    compiledMessagePattern = Pattern.compile(criteria.getMessageRegex(),
+                            Pattern.CASE_INSENSITIVE);
+                }
+            } catch (PatternSyntaxException e) {
+                JOptionPane.showMessageDialog(this,
+                        "Invalid regex pattern: " + e.getMessage(),
+                        "Regex Error", JOptionPane.ERROR_MESSAGE);
+                return;
+            }
+        }
+
+        filterCommitsByCriteria();
+    }
+
+    private void clearAdvancedFilter() {
+        currentFilterCriteria = new FilterCriteria();
+        compiledMessagePattern = null;
+        lastSearchResults = new java.util.HashMap<>();
+        detailPanel.setMatchedFiles(null);
+        tableModel.setData(allCommits);
+        statusBar.setStatus(allCommits.size() + " commits loaded");
+        commitTable.repaint();
+    }
+
+    @SuppressWarnings("unchecked")
+    private void filterCommitsByCriteria() {
+        if (currentFilterCriteria == null || currentFilterCriteria.isEmpty()) {
+            tableModel.setData(allCommits);
+            statusBar.setStatus(allCommits.size() + " commits loaded");
+            return;
+        }
+
+        statusBar.setStatus("Filtering commits…");
+
+        List<PlotCommit<PlotLane>> base = new ArrayList<>(allCommits);
+        if (base.isEmpty()) {
+            statusBar.setStatus("No commits loaded.");
+            return;
+        }
+
+        new SwingWorker<List<PlotCommit<PlotLane>>, Void>() {
+            @Override
+            protected List<PlotCommit<PlotLane>> doInBackground() {
+                List<PlotCommit<PlotLane>> filtered = new ArrayList<>();
+                Map<String, Set<String>> matchedFilesMap = new java.util.HashMap<>();
+
+                for (PlotCommit<PlotLane> commit : base) {
+                    Set<String> matchedFiles = matchesAllCriteria(commit);
+                    if (matchedFiles != null) {
+                        filtered.add(commit);
+                        if (!matchedFiles.isEmpty()) {
+                            matchedFilesMap.put(commit.getName(), matchedFiles);
+                        }
+                    }
+                }
+
+                lastSearchResults = matchedFilesMap;
+                return filtered;
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    List<PlotCommit<PlotLane>> filtered = get();
+                    tableModel.setData(filtered);
+                    statusBar.setStatus(filtered.size() + " commit" +
+                            (filtered.size() != 1 ? "s" : "") + " filtered");
+                    commitTable.repaint();
+
+                    int row = commitTable.getSelectedRow();
+                    if (row >= 0 && row < tableModel.getRowCount()) {
+                        ScmRevisionInformation rev = tableModel.getRevisionAt(row);
+                        if (rev != null) {
+                            detailPanel.setMatchedFiles(lastSearchResults.get(rev.getRevisionFullName()));
+                        }
+                    }
+                } catch (Exception ex) {
+                    log.log(Level.WARNING, "Filter failed", ex);
+                    statusBar.setStatus("Filter error: " + ex.getMessage());
+                }
+            }
+        }.execute();
+    }
+
+    private Set<String> matchesAllCriteria(PlotCommit<PlotLane> commit) {
+        Set<String> matchedFiles = new HashSet<>();
+
+        if (!matchesDateRange(commit)) {
+            return null;
+        }
+
+        if (!matchesAuthor(commit)) {
+            return null;
+        }
+
+        Set<String> fileMatches = matchesFilePath(commit);
+        if (currentFilterCriteria.getFilePath() != null &&
+                !currentFilterCriteria.getFilePath().isBlank() &&
+                fileMatches.isEmpty()) {
+            return null;
+        }
+        matchedFiles.addAll(fileMatches);
+
+        if (!matchesMessage(commit)) {
+            return null;
+        }
+
+        return matchedFiles;
+    }
+
+    private boolean matchesDateRange(PlotCommit<PlotLane> commit) {
+        String dateFromStr = currentFilterCriteria.getDateFrom();
+        String dateToStr = currentFilterCriteria.getDateTo();
+
+        if ((dateFromStr == null || dateFromStr.isBlank()) &&
+                (dateToStr == null || dateToStr.isBlank())) {
+            return true;
+        }
+
+        Date commitDate = GitemberUtil.intToDate(commit.getCommitTime());
+
+        try {
+            if (dateFromStr != null && !dateFromStr.isBlank()) {
+                Date fromDate = DATE_FORMAT.parse(dateFromStr);
+                if (commitDate.before(fromDate)) {
+                    return false;
+                }
+            }
+
+            if (dateToStr != null && !dateToStr.isBlank()) {
+                Date toDate = DATE_FORMAT.parse(dateToStr);
+                Calendar cal = Calendar.getInstance();
+                cal.setTime(toDate);
+                cal.add(Calendar.DAY_OF_MONTH, 1);
+                cal.add(Calendar.MILLISECOND, -1);
+                toDate = cal.getTime();
+
+                if (commitDate.after(toDate)) {
+                    return false;
+                }
+            }
+        } catch (ParseException e) {
+            log.log(Level.WARNING, "Date parse error", e);
+            return true;
+        }
+
+        return true;
+    }
+
+    private boolean matchesAuthor(PlotCommit<PlotLane> commit) {
+        String authorPattern = currentFilterCriteria.getAuthor();
+        if (authorPattern == null || authorPattern.isBlank()) {
+            return true;
+        }
+
+        if (commit.getAuthorIdent() == null) {
+            return false;
+        }
+
+        String authorName = commit.getAuthorIdent().getName();
+        String authorEmail = commit.getAuthorIdent().getEmailAddress();
+        String pattern = authorPattern.toLowerCase();
+
+        return (authorName != null && authorName.toLowerCase().contains(pattern)) ||
+                (authorEmail != null && authorEmail.toLowerCase().contains(pattern));
+    }
+
+    private Set<String> matchesFilePath(PlotCommit<PlotLane> commit) {
+        Set<String> matchedFiles = new HashSet<>();
+        String filePathPattern = currentFilterCriteria.getFilePath();
+
+        if (filePathPattern == null || filePathPattern.isBlank()) {
+            return matchedFiles;
+        }
+
+        try {
+            ScmRevisionInformation rev = Context.getGitRepoService().adapt(commit, null);
+            if (rev != null && rev.getAffectedItems() != null) {
+                String pattern = filePathPattern.toLowerCase();
+                for (ScmItem item : rev.getAffectedItems()) {
+                    String itemName = item.getShortName();
+                    if (itemName != null && itemName.toLowerCase().contains(pattern)) {
+                        matchedFiles.add(itemName);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.log(Level.FINE, "Error checking file paths for commit " + commit.getName(), e);
+        }
+
+        return matchedFiles;
+    }
+
+    private boolean matchesMessage(PlotCommit<PlotLane> commit) {
+        String messagePattern = currentFilterCriteria.getMessageRegex();
+        if (messagePattern == null || messagePattern.isBlank()) {
+            return true;
+        }
+
+        String shortMessage = commit.getShortMessage() != null ? commit.getShortMessage() : "";
+        String fullMessage = commit.getFullMessage() != null ? commit.getFullMessage() : "";
+
+        if (currentFilterCriteria.isRegexEnabled() && compiledMessagePattern != null) {
+            Matcher shortMatcher = compiledMessagePattern.matcher(shortMessage);
+            Matcher fullMatcher = compiledMessagePattern.matcher(fullMessage);
+            return shortMatcher.find() || fullMatcher.find();
+        } else {
+            String pattern = messagePattern.toLowerCase();
+            return shortMessage.toLowerCase().contains(pattern) ||
+                    fullMessage.toLowerCase().contains(pattern);
+        }
+    }
 
     public void loadHistory(String treeName, boolean allHistory) {
         loadHistory(treeName, allHistory, null);
@@ -539,6 +794,87 @@ public class HistoryPanel extends JPanel {
     @FunctionalInterface
     private interface CommitAction { String run() throws Exception; }
 
+    private void highlightDetailPanelMessage(ScmRevisionInformation rev) {
+        if (rev == null || currentFilterCriteria == null || currentFilterCriteria.isEmpty()) {
+            detailPanel.clearHighlights();
+            return;
+        }
+
+        List<String> highlightTerms = new ArrayList<>();
+
+        String author = currentFilterCriteria.getAuthor();
+        if (author != null && !author.isBlank()) {
+            highlightTerms.add(author);
+        }
+
+        String msg = currentFilterCriteria.getMessageRegex();
+        if (msg != null && !msg.isBlank()) {
+            highlightTerms.add(msg);
+        }
+
+        String search = searchField.getText().trim();
+        if (search.length() >= 3) {
+            highlightTerms.add(search);
+        }
+
+        detailPanel.applyHighlights(highlightTerms, compiledMessagePattern);
+    }
+
+    static String highlightHtml(String text, String term, boolean isRegex, Pattern compiledPattern) {
+        if (text == null || text.isEmpty()) return "";
+        if (term == null || term.isEmpty()) return escapeHtml(text);
+
+        String escaped = escapeHtml(text);
+        String escapedTerm = escapeHtml(term);
+
+        if (isRegex && compiledPattern != null) {
+            Matcher m = compiledPattern.matcher(text);
+            StringBuilder sb = new StringBuilder("<html>");
+            int lastEnd = 0;
+            while (m.find()) {
+                if (m.start() > lastEnd) {
+                    sb.append(escapeHtml(text.substring(lastEnd, m.start())));
+                }
+                sb.append("<span style='background-color:#FFEB3B;color:#000;'>")
+                        .append(escapeHtml(m.group()))
+                        .append("</span>");
+                lastEnd = m.end();
+            }
+            if (lastEnd < text.length()) {
+                sb.append(escapeHtml(text.substring(lastEnd)));
+            }
+            sb.append("</html>");
+            return sb.toString();
+        }
+
+        String lowerText = escaped.toLowerCase();
+        String lowerTerm = escapedTerm.toLowerCase();
+        int idx = lowerText.indexOf(lowerTerm);
+        if (idx < 0) return escaped;
+
+        StringBuilder sb = new StringBuilder("<html>");
+        int lastEnd = 0;
+        while (idx >= 0) {
+            sb.append(escaped, lastEnd, idx);
+            sb.append("<span style='background-color:#FFEB3B;color:#000;'>")
+                    .append(escaped, idx, idx + escapedTerm.length())
+                    .append("</span>");
+            lastEnd = idx + escapedTerm.length();
+            idx = lowerText.indexOf(lowerTerm, lastEnd);
+        }
+        sb.append(escaped.substring(lastEnd));
+        sb.append("</html>");
+        return sb.toString();
+    }
+
+    private static String escapeHtml(String s) {
+        if (s == null) return "";
+        return s.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\"", "&quot;");
+    }
+
     // Custom cell renderer: graph canvas on the left, commit message label on the right
     private class GraphCellRenderer extends JPanel implements TableCellRenderer {
 
@@ -567,11 +903,24 @@ public class HistoryPanel extends JPanel {
             PlotCommit<PlotLane> commit = tableModel.getCommitAt(row);
             graphCanvas.setCommit(commit, bg);
 
+            String message;
             if (commit != null) {
-                messageLabel.setText(commit.getShortMessage() != null ? commit.getShortMessage() : "");
+                message = commit.getShortMessage() != null ? commit.getShortMessage() : "";
             } else {
-                // file-history mode: value is already the short-message string
-                messageLabel.setText(value != null ? value.toString() : "");
+                message = value != null ? value.toString() : "";
+            }
+
+            String msgTerm = currentFilterCriteria != null ? currentFilterCriteria.getMessageRegex() : null;
+            boolean hasMsgFilter = msgTerm != null && !msgTerm.isBlank();
+            String searchTerm = searchField.getText().trim();
+
+            if (hasMsgFilter && !isSelected) {
+                boolean isRegex = currentFilterCriteria.isRegexEnabled();
+                messageLabel.setText(highlightHtml(message, msgTerm, isRegex, compiledMessagePattern));
+            } else if (searchTerm.length() >= 3 && !isSelected) {
+                messageLabel.setText(highlightHtml(message, searchTerm, false, null));
+            } else {
+                messageLabel.setText(message);
             }
 
             doLayout();
@@ -613,6 +962,50 @@ public class HistoryPanel extends JPanel {
             Graphics2D g2 = (Graphics2D) g.create();
             graphRenderer.render(g2, commit, getHeight());
             g2.dispose();
+        }
+    }
+
+    private class DateCellRenderer extends DefaultTableCellRenderer {
+        private static final Color DATE_FILTER_BG_LIGHT = new Color(230, 245, 255);
+        private static final Color DATE_FILTER_BG_DARK  = new Color(30, 50, 70);
+
+        @Override
+        public Component getTableCellRendererComponent(JTable table, Object value,
+                                                       boolean isSelected, boolean hasFocus,
+                                                       int row, int column) {
+            super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column);
+            setHorizontalAlignment(CENTER);
+
+            if (!isSelected && currentFilterCriteria != null) {
+                boolean hasDateFilter = (currentFilterCriteria.getDateFrom() != null && !currentFilterCriteria.getDateFrom().isBlank()) ||
+                        (currentFilterCriteria.getDateTo() != null && !currentFilterCriteria.getDateTo().isBlank());
+                if (hasDateFilter) {
+                    boolean dark = SyntaxStyleUtil.isDarkTheme();
+                    setBackground(dark ? DATE_FILTER_BG_DARK : DATE_FILTER_BG_LIGHT);
+                    setForeground(table.getForeground());
+                } else {
+                    setBackground(table.getBackground());
+                    setForeground(table.getForeground());
+                }
+            }
+            return this;
+        }
+    }
+
+    private class AuthorCellRenderer extends DefaultTableCellRenderer {
+        @Override
+        public Component getTableCellRendererComponent(JTable table, Object value,
+                                                       boolean isSelected, boolean hasFocus,
+                                                       int row, int column) {
+            super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column);
+
+            String authorTerm = currentFilterCriteria != null ? currentFilterCriteria.getAuthor() : null;
+            boolean hasAuthorFilter = authorTerm != null && !authorTerm.isBlank();
+
+            if (hasAuthorFilter && !isSelected && value != null) {
+                setText(highlightHtml(value.toString(), authorTerm, false, null));
+            }
+            return this;
         }
     }
 
